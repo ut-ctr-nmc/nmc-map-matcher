@@ -88,8 +88,10 @@ class OSMReader:
 // Bus route relations, used only to filter service roads below:
 relation["type"="route"]["route"="bus"] -> .busRoutes;
 (
-  // 1. Get all standard main highway types (excluding service)
-  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|unclassified|residential|living_street)$"];
+  // 1. Get all standard main highway types (excluding service), plus roads under
+  // construction (highway=construction, with the eventual type in the "construction"
+  // tag), which traffic may still use during construction, e.g. rebuilt frontage roads
+  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|unclassified|residential|living_street|construction)$"];
 
   // 2. Isolate service roads that are part of active bus route relations
   way["highway"="service"](r.busRoutes);
@@ -407,6 +409,10 @@ relation["type"="route"]["route"="bus"] -> .busRoutes;
         # HTTP 200, with a "remark" and partial or no data, which must not pass quietly:
         if "runtime error" in result.get("remark", ""):
             raise RuntimeError(f"Overpass API query failed: {result['remark']}")
+        # How current the server's copy of OpenStreetMap is:
+        logging.info(
+            f"OSM data as of {result.get('osm3s', {}).get('timestamp_osm_base', 'unknown')}"
+        )
 
         # Pass #1: Nodes:
         nodeCount = 0
