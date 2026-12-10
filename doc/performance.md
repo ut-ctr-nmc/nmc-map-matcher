@@ -220,7 +220,6 @@ Small items that the caching work did not reach:
 - `Map.findPointsOnLinks()` still calls `self.graph.out_degree()` — the last NetworkX call on a matching hot path — when `outLinkLookup` already holds the answer.
 - `Map.PointOnLink.getDistanceAlong()` still reads `geometry.length` from GEOS instead of the cached `data["length"]`.
 - `graph.hasMoreThan()` and `graph.hasExactly()` are now dead. They existed for the generator-based `outgoingLinks()`, which returns a tuple.
-- `WalkPathProcessor.Params.limitDirectDistRev` is plumbed through from `PathEngine.Params` and documented in [Path Match](path_match.md), but nothing reads it. Either the backtracking limit it describes was lost, or the parameter should be removed.
 - `GlobalPathCache` stores no cost alongside a cached next link, so `_walkPath()` substitutes a cached shortcut for the full outgoing list without being able to check whether it is still the cheaper option. Adding the "expense" third element noted in the `TODO` there is what would make that substitution safe to trust.
 
 ### Concurrency

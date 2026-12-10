@@ -99,6 +99,7 @@ class PathEngine:
         @param limitDirectDist: Radius (m) to allow new proposed paths from one point to another (default: 500.0)
         @param limitDirectDistRev: Radius (m) to allow backtracking on a link (e.g. entering an off-map parking lot) (default: 160.0)
         @param distFactor: "f_d": Cost multiplier for linear path distance (default: 1.0)
+        @param revFactor: Further multiplier on distFactor for distance backtracked along a link, so that moving forward on a link is favored over backing up on its reverse twin (default: 1.0 = no preference). New since Perrine et al., 2015
         @param driftFactor: "f_r": Cost multiplier for distance from trackpoint to its basemap link (default: 2.0)
         @param nonPerpPenalty: "f_p": Penalty multiplier for trackpoints that aren't perpendicular to basemap links (default: 1.5)
         @param limitClosestPoints: "q_p": Number of close-proximity points that are considered for each trackpoint (default: 12)
@@ -115,6 +116,7 @@ class PathEngine:
         limitDirectDist: float = 500.0
         limitDirectDistRev: float = 160.0
         distFactor: float = 1.0
+        revFactor: float = 1.0
         driftFactor: float = 2.0
         nonPerpPenalty: float = 1.5
         limitClosestPoints: int = 12
@@ -200,6 +202,7 @@ class PathEngine:
         driftFactor: float = self.params.driftFactor
         nonPerpPenalty: float = self.params.nonPerpPenalty
         distFactor: float = self.params.distFactor
+        revFactor: float = self.params.revFactor
         prevCosts: PathEngine.PrevCosts = self.prevCosts
         segLenDiffFactor: float = self.params.segLenDiffFactor
 
@@ -249,10 +252,13 @@ class PathEngine:
                             cost += segLenDiff * segLenDiffFactor
                 else:
                     cost = 0.0
-                return cost + abs(distance) * distFactor
                 # Change from Perrine et al., 2015: Use absolute value of distance here because all movement
                 # should be incrementing even in cases where a proposed path is moving back and forth on a link
-                # because of shape point noise or tiny U-turns.
+                # because of shape point noise or tiny U-turns. Backing up (negative distance) is scaled by
+                # revFactor, which breaks the tie between a link and its reverse twin of the same shape.
+                if distance < 0.0:
+                    return cost - distance * distFactor * revFactor
+                return cost + distance * distFactor
 
         # Bake an exceeds checker:
         def exceedsPreviousCosts(

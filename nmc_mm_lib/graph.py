@@ -1046,6 +1046,17 @@ class WalkPathProcessor:
 
         # Are we at our currently analyzed destination?
         if walkPathElem.incomingLink is self.pointOnLinkDest.link:
+            # Origin and destination on the same link, with the destination behind the
+            # origin: the distance is negative. Allow only so much backtracking (GPS
+            # jitter, a short reverse or wrong-way movement). Past that, this pairing
+            # has no path, and other candidate links (e.g. the reverse link or the
+            # other carriageway) are left to compete:
+            if (
+                walkPathElem.prevStruct is None
+                and -walkPathElem.distance > self.params.limitDirectDistRev
+            ):
+                return
+
             # Log winner for this round:
             self.winner = walkPathElem
             self.backtrackLimit = walkPathElem.distance
