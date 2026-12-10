@@ -25,9 +25,10 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 import requests
 from nmc_mm_lib import graph
-from typing import Any, Hashable, NamedTuple
+from typing import Any, Hashable, NamedTuple, Sequence
 import json
 import logging
+import time
 
 
 class OSMReader:
@@ -73,21 +74,35 @@ class OSMReader:
         tags: tuple[tuple[str, Hashable], ...]
         nodes: tuple["OSMReader.Node", ...]
 
-    # Determine roadway types we're interested in:
+    # Determine roadway types we're interested in. This is the body of the query: it
+    # must leave the ways it selects in the default set for getChunk() to recurse
+    # down to their nodes.
+    #
+    # The bus route relations are gathered into a named set outside of the union, so
+    # that they only serve as a filter for service roads. (Inside the union, the
+    # relations themselves landed in the result, and the recursion that follows then
+    # pulled in every member way of every bus route crossing the bounding box,
+    # regardless of roadway type and location: intercity routes brought in highways
+    # far outside of the box.)
     HIGHWAY_CLAUSE: str = """
-// 1. Get all standard main highway types (excluding service)
-way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|unclassified|residential|living_street)$"];
-
-// 2. Isolate service roads that are part of active bus route relations
+// Bus route relations, used only to filter service roads below:
 relation["type"="route"]["route"="bus"] -> .busRoutes;
-way["highway"="service"](r.busRoutes);
+(
+  // 1. Get all standard main highway types (excluding service)
+  way["highway"~"^(motorway|trunk|primary|secondary|tertiary|motorway_link|trunk_link|primary_link|secondary_link|unclassified|residential|living_street)$"];
 
-// 3. Isolate service roads explicitly tagged for bus access
-way["highway"="service"]["bus"~"^(yes|designated)$"];
-way["highway"="service"]["psv"="yes"];
+  // 2. Isolate service roads that are part of active bus route relations
+  way["highway"="service"](r.busRoutes);
+
+  // 3. Isolate service roads explicitly tagged for bus access
+  way["highway"="service"]["bus"~"^(yes|designated)$"];
+  way["highway"="service"]["psv"="yes"];
+);
     """
     TIMEOUT: int = 25
-    CACHE_VERSION: int = 1
+    RETRIES: int = 5  # Attempts per chunk when the Overpass server is busy
+    RETRY_WAIT_SEC: int = 30  # Wait before a retry; multiplied by the attempt number
+    CACHE_VERSION: int = 2  # 2: bus route query fix; list of bounding boxes
     nodeCache: dict[Hashable, Node]
     # Ways are keyed by their OSM ID rather than collected into a set. A set of
     # Way records iterates in an order that depends on the per-process hash of
@@ -97,14 +112,23 @@ way["highway"="service"]["psv"="yes"];
     wayNodeLkp: dict[Hashable, set[Hashable]]  # Node ID -> IDs of ways using it
 
     def __init__(
-        self, endpoint: str, bounds: OverpassBounds, cacheFilename: str | None = None
+        self,
+        endpoint: str,
+        bounds: "OverpassBounds | Sequence[OverpassBounds]",
+        cacheFilename: str | None = None,
     ) -> None:
         """
+        @param bounds: One bounding box, or several that together cover the area of
+            interest; they may overlap, as ways and nodes are only stored once
         @param cacheFilename: If given, geoRead() reads previously fetched OSM data from
             this JSON file rather than querying Overpass, and writes the file after a query
         """
         self.endpoint = endpoint
-        self.bounds = bounds
+        self.boundsList: tuple[OSMReader.OverpassBounds, ...] = (
+            (bounds,) if isinstance(bounds, OSMReader.OverpassBounds) else tuple(bounds)
+        )
+        if not self.boundsList:
+            raise ValueError("At least one bounding box is needed")
         self.cacheFilename = cacheFilename
 
     def geoRead(self) -> None:
@@ -119,28 +143,28 @@ way["highway"="service"]["psv"="yes"];
         if self.cacheFilename and self.cacheRead():
             return
 
-        logging.info(f"Fetching {self.bounds.stepsEW}x{self.bounds.stepsNS} OSM data")
-        blockWidth = (self.bounds.maxLon - self.bounds.minLon) / self.bounds.stepsEW
-        blockHeight = (self.bounds.maxLat - self.bounds.minLat) / self.bounds.stepsNS
-        for vStep in range(self.bounds.stepsNS):
-            for hStep in range(self.bounds.stepsEW):
-                lowCoords = (
-                    self.bounds.minLat
-                    + blockHeight * vStep
-                    - blockHeight * self.bounds.overlap,
-                    self.bounds.minLon
-                    + blockWidth * hStep
-                    - blockWidth * self.bounds.overlap,
-                )
-                highCoords = (
-                    self.bounds.minLat
-                    + blockHeight * (vStep + 1)
-                    + blockHeight * self.bounds.overlap,
-                    self.bounds.minLon
-                    + blockWidth * (hStep + 1)
-                    + blockWidth * self.bounds.overlap,
-                )
-                self.getChunk(lowCoords, highCoords)
+        for boundsIdx, bounds in enumerate(self.boundsList):
+            logging.info(
+                f"Fetching {bounds.stepsEW}x{bounds.stepsNS} OSM data for bounding box "
+                f"{boundsIdx + 1} of {len(self.boundsList)}"
+            )
+            blockWidth = (bounds.maxLon - bounds.minLon) / bounds.stepsEW
+            blockHeight = (bounds.maxLat - bounds.minLat) / bounds.stepsNS
+            for vStep in range(bounds.stepsNS):
+                for hStep in range(bounds.stepsEW):
+                    lowCoords = (
+                        bounds.minLat + blockHeight * vStep - blockHeight * bounds.overlap,
+                        bounds.minLon + blockWidth * hStep - blockWidth * bounds.overlap,
+                    )
+                    highCoords = (
+                        bounds.minLat
+                        + blockHeight * (vStep + 1)
+                        + blockHeight * bounds.overlap,
+                        bounds.minLon
+                        + blockWidth * (hStep + 1)
+                        + blockWidth * bounds.overlap,
+                    )
+                    self.getChunk(lowCoords, highCoords)
 
         if self.cacheFilename:
             self.cacheWrite()
@@ -188,7 +212,7 @@ way["highway"="service"]["psv"="yes"];
         return {
             "version": self.CACHE_VERSION,
             "endpoint": self.endpoint,
-            "bounds": dict(self.bounds._asdict()),
+            "bounds": [dict(bounds._asdict()) for bounds in self.boundsList],
             "highwayClause": self.HIGHWAY_CLAUSE,
         }
 
@@ -350,7 +374,7 @@ way["highway"="service"]["psv"="yes"];
         """
         Internal function to make a single Overpass API query for the specified bounding box
         """
-        queryStr = f"[out:json][timeout:{self.TIMEOUT}][bbox:{lowCoords[0]},{lowCoords[1]},{highCoords[0]},{highCoords[1]}];({self.HIGHWAY_CLAUSE});(._;>;);out meta;"
+        queryStr = f"[out:json][timeout:{self.TIMEOUT}][bbox:{lowCoords[0]},{lowCoords[1]},{highCoords[0]},{highCoords[1]}];{self.HIGHWAY_CLAUSE}(._;>;);out meta;"
         logging.info(
             f"Fetching from Overpass API ({lowCoords[0]:.3f}, {lowCoords[1]:.3f})-({highCoords[0]:.3f}, {highCoords[1]:.3f})"
         )
@@ -360,11 +384,29 @@ way["highway"="service"]["psv"="yes"];
             "Content-Type": "text/plain",
             "User-Agent": "NMCMapMatcher/2.0",
         }
-        response = requests.post(
-            self.endpoint, data={"data": queryStr}, headers=headers
-        )
+        # The public Overpass servers turn away requests when busy (429, 502, 503, 504);
+        # with many chunks to fetch, retry those after a growing wait:
+        for attempt in range(1, self.RETRIES + 1):
+            response = requests.post(
+                self.endpoint,
+                data={"data": queryStr},
+                headers=headers,
+                timeout=self.TIMEOUT + 60,
+            )
+            if response.status_code not in (429, 502, 503, 504) or attempt == self.RETRIES:
+                break
+            waitSec = self.RETRY_WAIT_SEC * attempt
+            logging.warning(
+                f"Overpass API returned {response.status_code}; retrying in {waitSec} s "
+                f"(attempt {attempt} of {self.RETRIES})"
+            )
+            time.sleep(waitSec)
         response.raise_for_status()
         result = response.json()
+        # A query that runs out of time or memory on the server still comes back as
+        # HTTP 200, with a "remark" and partial or no data, which must not pass quietly:
+        if "runtime error" in result.get("remark", ""):
+            raise RuntimeError(f"Overpass API query failed: {result['remark']}")
 
         # Pass #1: Nodes:
         nodeCount = 0
