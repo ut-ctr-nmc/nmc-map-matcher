@@ -306,9 +306,53 @@ relation["type"="route"]["route"="bus"] -> .busRoutes;
         except OSError as exc:
             logging.warning(f"Cannot write OSM cache {self.cacheFilename}: {exc}")
 
+    # Link IDs pack the way ID, the segment's position along the way, and the direction
+    # of travel into one integer (see packLinkID()). Segment numbers take up these bits:
+    LINK_SEG_BITS: int = 19
+
+    @staticmethod
+    def packLinkID(wayID: int, segment: int, reverse: bool) -> int:
+        """
+        Forms the ID of a link: the OSM way ID times 2^20, plus the segment number (0 for
+        the first stretch of the way between junctions) times 2, plus 1 for the direction
+        against the way's node order. This is unique for every link and fits in a signed
+        64-bit integer (PostgreSQL bigint) for way IDs below 2^43.
+
+        Text IDs formed from the way ID and end nodes were not unique: a two-way loop that
+        meets other roads at only two nodes has two stretches between the same nodes.
+
+        @param wayID: The OSM way ID
+        @param segment: The 0-based number of the stretch along the way
+        @param reverse: True for travel against the way's node order
+        @return: The link ID
+        """
+        if not 0 <= segment < 1 << OSMReader.LINK_SEG_BITS:
+            raise ValueError(f"Way {wayID} has too many segments ({segment + 1})")
+        if not 0 <= wayID < 1 << (63 - OSMReader.LINK_SEG_BITS - 1):
+            raise ValueError(f"Way ID {wayID} is out of range for a link ID")
+        return (wayID << (OSMReader.LINK_SEG_BITS + 1)) | (segment << 1) | int(reverse)
+
+    @staticmethod
+    def unpackLinkID(linkID: int) -> tuple[int, int, bool]:
+        """
+        Reverses packLinkID().
+
+        @return: (way ID, segment number, reverse)
+        """
+        return (
+            linkID >> (OSMReader.LINK_SEG_BITS + 1),
+            (linkID >> 1) & ((1 << OSMReader.LINK_SEG_BITS) - 1),
+            bool(linkID & 1),
+        )
+
     def addToMap(self, map: graph.Map) -> None:
         """
         Utility for loading the OSM Nodes and Ways to a None/Link representation in given graph.Map
+
+        Links are identified by packLinkID(). Each link's metadata also has a "label" that
+        is readable: "{way ID}:{segment}{f|r}:{start node ID}->{end node ID}", with "f" for the
+        direction of the way's node order and "r" against it (a closed loop way that only
+        meets other roads where it starts has the same end nodes in both directions).
         """
         logging.info("Loading into map")
         addedNodes: set[OSMReader.Node] = set()
@@ -323,6 +367,7 @@ relation["type"="route"]["route"="bus"] -> .busRoutes;
         # path wins from one run to the next:
         for way in (w for w in self.sortedWays() if len(w.nodes) > 1):
             startIdx = 0
+            segment = 0
             for index, node in enumerate(way.nodes):
                 endFlag = False
                 if index == len(way.nodes) - 1 or len(self.wayNodeLkp[node.id]) > 1:
@@ -349,25 +394,29 @@ relation["type"="route"]["route"="bus"] -> .busRoutes;
                             for k, v in zip(way._fields, way)
                             if k not in {"id", "nodes"}
                         }
+                        startNodeID = way.nodes[startIdx].id
                         map.addLink(
-                            linkID=f"{way.id}:{way.nodes[startIdx].id}->{node.id}",
-                            origNodeID=way.nodes[startIdx].id,
+                            linkID=self.packLinkID(int(way.id), segment, False),  # type: ignore[arg-type]
+                            origNodeID=startNodeID,
                             destNodeID=node.id,
                             controlPoints=controlPoints,
-                            metadata=metadata,
+                            metadata=metadata
+                            | {"label": f"{way.id}:{segment}f:{startNodeID}->{node.id}"},
                         )
                         linkCount += 1
                         if not way.oneWay:
                             # We need our map to be unidirectional, so create reverse link:
                             map.addLink(
-                                linkID=f"{way.id}:{node.id}->{way.nodes[startIdx].id}",
+                                linkID=self.packLinkID(int(way.id), segment, True),  # type: ignore[arg-type]
                                 origNodeID=node.id,
-                                destNodeID=way.nodes[startIdx].id,
+                                destNodeID=startNodeID,
                                 controlPoints=reversed(controlPoints),
-                                metadata=metadata,
+                                metadata=metadata
+                                | {"label": f"{way.id}:{segment}r:{node.id}->{startNodeID}"},
                             )
                             reversedLinkCount += 1
                         startIdx = index
+                        segment += 1
         logging.info(
             f"Number of nodes: {len(addedNodes)}; Number of links: {linkCount}; Reversed: {reversedLinkCount}"
         )

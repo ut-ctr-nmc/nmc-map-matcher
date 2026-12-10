@@ -138,6 +138,9 @@ def readStandardDump(
             seq=int(inData["trackSeq"]),
         )
         link = baseMap.getLinkByID(inData["linkID"])
+        if not link and inData["linkID"].lstrip("-").isdigit():
+            # Integer link IDs come back from the CSV file as text:
+            link = baseMap.getLinkByID(int(inData["linkID"]))
         if not link:
             logging.warning(
                 "The path match file refers to a nonexistent link"

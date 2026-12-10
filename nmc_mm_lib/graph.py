@@ -25,6 +25,7 @@ along with this program.  If not, see <http://www.gnu.org/licenses/>.
 
 from collections.abc import Hashable, Iterable, Sequence
 import heapq
+import logging
 from typing import Callable, MutableMapping, Any, NamedTuple, Self
 from dataclasses import dataclass
 import shapely
@@ -293,6 +294,12 @@ class Map:
         """
         if not alreadyXformed:
             geometry = transform(self.transformer.transform, geometry)
+        if self.graph.has_edge(origNodeID, destNodeID, key=linkID):
+            # NetworkX would quietly replace the existing link:
+            logging.warning(
+                f"Link ID {linkID} from node {origNodeID} to {destNodeID} is used twice; "
+                "the earlier link is replaced"
+            )
         self.graph.add_edge(
             origNodeID,
             destNodeID,
